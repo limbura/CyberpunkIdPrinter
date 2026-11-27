@@ -4,6 +4,7 @@
 
 Interactive V5G label printer experiment, based on a working FunPrint capture.
 
+Scan and select a BLE device (or specify --address to skip discovery).
 Connect once and choose operations repeatedly from the console:
   1 - send F0 positioning command
   2 - print one X (40 x 30 mm label)
@@ -201,8 +202,60 @@ async def choose_command():
         return '0'
 
 
+async def select_printer(log):
+    """Discover BLE devices, prioritizing familiar printer names/services."""
+    from bleak import BleakScanner
+
+    while True:
+        log('Scanning for BLE devices (8 seconds)...')
+        advertisements = await BleakScanner.discover(timeout=8, return_adv=True)
+        devices = []
+        for device, adv in advertisements.values():
+            name = adv.local_name or device.name or '(без имени)'
+            upper_name = name.upper()
+            likely = (
+                upper_name.startswith(('MX', 'AZ-P2108X', 'KP-IM606', 'GV-MA211',
+                                       'AC695X_PRINT', 'V5X', 'X1', 'X2'))
+                or any(uuid.lower() == '0000ae30-0000-1000-8000-00805f9b34fb'
+                       for uuid in adv.service_uuids)
+            )
+            devices.append((device, name, likely, adv.rssi))
+        devices.sort(key=lambda item: (not item[2], -item[3], item[1].casefold()))
+        if not devices:
+            log('BLE-устройства не найдены. Проверь, что принтер включён.')
+        else:
+            log('Найденные BLE-устройства (* — возможный принтер, протокол не проверен):')
+            for index, (device, name, likely, rssi) in enumerate(devices, 1):
+                mark = '*' if likely else ' '
+                log(f'{index:2d}. {mark} {name} | {device.address} | {rssi} dBm')
+        while True:
+            try:
+                choice = (await asyncio.to_thread(
+                    input, 'Номер устройства, r — повторить поиск, 0 — выход: '
+                )).strip().lower()
+            except EOFError:
+                return None
+            if choice == '0':
+                return None
+            if choice == 'r':
+                break
+            if choice.isascii() and choice.isdecimal():
+                index = int(choice)
+                if 1 <= index <= len(devices):
+                    device, name, _, _ = devices[index - 1]
+                    log(f'Selected: {name} | {device.address}')
+                    return device
+            print('Неверный номер устройства.')
+
+
 async def experiment(args, log):
     from bleak import BleakClient
+    target = args.address
+    if target is None:
+        target = await select_printer(log)
+        if target is None:
+            log('Поиск отменён.')
+            return
     decoder = Decoder()
     f0_reply = asyncio.Queue()
     ready = asyncio.Event()
@@ -228,8 +281,8 @@ async def experiment(args, log):
         if faults:
             raise RuntimeError(faults[0])
 
-    log('Connecting to ' + args.address)
-    async with BleakClient(args.address, timeout=20) as client:
+    log('Connecting to ' + (target if isinstance(target, str) else target.address))
+    async with BleakClient(target, timeout=20) as client:
         await client.start_notify(NOTIFY, notify)
         await asyncio.sleep(1)
 
@@ -387,7 +440,7 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--address', default='EB:11:06:26:77:26')
+    parser.add_argument('--address', help='BLE MAC/address; omit to scan and select a device')
     parser.add_argument('--settle', type=float, default=3,
                         help='2..15 seconds after sending the raster; not a completion ACK')
     parser.add_argument('--self-test', action='store_true')
