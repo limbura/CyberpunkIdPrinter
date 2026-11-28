@@ -218,7 +218,7 @@ class TiMiniBackend:
             if found is not None:
                 endpoint = DeviceInfo(
                     name=target_name or found.name or "", address=found.address,
-                    paired=False, transport=DeviceTransport.BLE,
+                    paired=None, transport=DeviceTransport.BLE,
                 )
                 devices = discovery.devices_from_scan([endpoint])
                 logging.getLogger(__name__).info(
