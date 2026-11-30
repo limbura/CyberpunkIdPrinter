@@ -10,7 +10,12 @@ Connect once and choose operations repeatedly from the console:
   2 - print one X (40 x 30 mm label)
   3 <mm> - advance paper (experimental A1)
   4 <mm> - retract paper (experimental A0)
+  5 - query A3 printer status
   0 - disconnect and exit
+
+Diagnostic mode: paper-out statuses (01/09) are logged but do not block TX.
+Other known faults and BLE flow control remain enforced.
+F0 unexpected replies/timeouts are logged without closing the session.
 
 No automatic F0, no retries, no automatic extra paper feed.
 Measured for A1: 1 payload unit moves paper about 0.25 mm (4 units/mm).
@@ -102,9 +107,9 @@ def parse_menu_command(line):
         return '', None
     if parts[0] in ('3', '4') and len(parts) == 2:
         return parts[0], parse_distance(parts[1])
-    if len(parts) == 1 and parts[0] in ('0', '1', '2', '3', '4'):
+    if len(parts) == 1 and parts[0] in ('0', '1', '2', '3', '4', '5'):
         return parts[0], None
-    raise ValueError('Expected 0, 1, 2, 3 [mm], or 4 [mm]')
+    raise ValueError('Expected 0, 1, 2, 3 [mm], 4 [mm], or 5')
 
 
 class Decoder:
@@ -194,10 +199,11 @@ async def choose_command():
     print('  2 - Напечатать один крест X (40 x 30 мм)')
     print('  3 <мм> - Подать бумагу вперёд (A1), например: 3 6')
     print('  4 <мм> - Втянуть бумагу назад (A0), например: 4 6')
+    print('  5 - Запросить состояние принтера (A3)')
     print('  0 - Отключиться и завершить скрипт')
     print('=' * 49)
     try:
-        return (await asyncio.to_thread(input, 'Выбери команду [0/1/2/3/4]: ')).strip()
+        return (await asyncio.to_thread(input, 'Выбери команду [0/1/2/3/4/5]: ')).strip()
     except EOFError:
         return '0'
 
@@ -258,6 +264,7 @@ async def experiment(args, log):
             return
     decoder = Decoder()
     f0_reply = asyncio.Queue()
+    status_reply = asyncio.Queue(maxsize=1)
     ready = asyncio.Event()
     ready.set()
     faults = []
@@ -274,8 +281,15 @@ async def experiment(args, log):
                 ready.clear()
             elif op == 0xAE and payload == b'\0':
                 ready.set()
-            elif op == 0xA3 and payload and payload[0] in (1, 9, 4, 8):
-                faults.append(f'Printer error/status: {payload.hex(" ")}')
+            elif op == 0xA3 and payload:
+                if status_reply.full():
+                    status_reply.get_nowait()
+                status_reply.put_nowait(payload)
+                log(f'A3 status payload: {payload.hex(" ").upper()}')
+                if payload[0] in (1, 9):
+                    log('WARNING: Paper out status; diagnostic mode permits TX.')
+                elif payload[0] in (4, 8):
+                    faults.append(f'Printer error/status: {payload.hex(" ")}')
 
     def check():
         if faults:
@@ -308,18 +322,35 @@ async def experiment(args, log):
             try:
                 reply = await asyncio.wait_for(f0_reply.get(), 15)
             except asyncio.TimeoutError:
-                raise RuntimeError('No F0 reply within 15 seconds. Stopping; no retry.') from None
+                log('WARNING: No F0 reply within 15 seconds. No retry; inspect paper position.')
+                return False
             if reply != b'\x01':
-                raise RuntimeError('Unexpected F0 reply: ' + reply.hex(' '))
+                log('WARNING: Unexpected F0 reply: ' + reply.hex(' '))
+                check()
+                return False
             check()
             log('Captured F0 reply received (01); check physical paper position.')
             await asyncio.sleep(0.5)
+            return True
+
+        async def query_status():
+            while not status_reply.empty():
+                status_reply.get_nowait()
+            await send(packet(0xA3, b'\0'))
+            try:
+                reply = await asyncio.wait_for(status_reply.get(), 5)
+            except asyncio.TimeoutError:
+                log('WARNING: No A3 reply within 5 seconds. No retry.')
+                return
+            log('A3 query result (first A3 notification after TX): ' + reply.hex(' ').upper())
+            check()
 
         log('Connected. Menu is ready; no automatic positioning or printing.')
         f0_count = 0
         print_count = 0
         feed_count = 0
         retract_count = 0
+        status_count = 0
         while True:
             check()
             raw_command = await choose_command()
@@ -340,8 +371,14 @@ async def experiment(args, log):
                 break
             if command == '1':
                 f0_count += 1
-                await position(f'F0 #{f0_count}: Positioning on user request')
-                log('F0 finished. Inspect physical position; choose the next command.')
+                if await position(f'F0 #{f0_count}: Positioning on user request'):
+                    log('F0 finished. Inspect physical position; choose the next command.')
+                else:
+                    log('F0 success not confirmed. Inspect physical position; choose the next command.')
+            elif command == '5':
+                status_count += 1
+                log(f'A3 #{status_count}: Query printer status')
+                await query_status()
             elif command == '2':
                 print_count += 1
                 log(f'PRINT #{print_count}: Sending ONE X, '
@@ -376,9 +413,10 @@ async def experiment(args, log):
                 log('Motion command sent (not a completion ACK). '
                     'Measure actual movement before choosing the next command.')
             else:
-                print('Неизвестная команда. Введи 0, 1, 2, 3 <мм> или 4 <мм>.')
+                print('Неизвестная команда. Введи 0, 1, 2, 3 <мм>, 4 <мм> или 5.')
         log(f'Session finished: {f0_count} F0, {print_count} print, '
-            f'{feed_count} A1 feed, {retract_count} A0 retract operation(s).')
+            f'{feed_count} A1 feed, {retract_count} A0 retract, '
+            f'{status_count} A3 query operation(s).')
 
 
 def is_black(row, x):
@@ -396,6 +434,10 @@ def self_test():
     assert motion_packet(0xA0, 25)[1] == 100
     assert parse_menu_command('3 6,5') == ('3', 6.5)
     assert parse_menu_command('4') == ('4', None)
+    assert parse_menu_command('5') == ('5', None)
+    assert packet(0xA3, b'\0') == bytes.fromhex('5178a30001000000ff')
+    status = bytes.fromhex('5178a301030001039895ff')
+    assert Decoder().feed(status) == [status]
     assert parse_menu_command('3 25') == ('3', 25.0)
     for invalid in (0, -1, 0.01, float('nan'), float('inf'), MAX_MOTION_MM + 0.1):
         try:
@@ -460,7 +502,7 @@ def main():
             output.write(line + '\n')
             output.flush()
         log('Log: ' + str(path))
-        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 0=exit; no retries; A2 TX hex omitted.')
+        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 0=exit; paper-out TX allowed; no retries; A2 TX hex omitted.')
         try:
             asyncio.run(experiment(args, log))
             return 0
