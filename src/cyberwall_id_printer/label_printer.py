@@ -186,7 +186,15 @@ class LabelPrinter:
     async def confirm_removed(self):
         self._check_loop()
         async with self._lock:
+            previous_state = self.state
+            previous_epoch = self._epoch
             await self._status()
+            # A recovered fault can invalidate a previously presented label.
+            # Keep UNKNOWN and do not confirm removal or enable reverse motion.
+            if (previous_state == LabelState.PRESENTED
+                    and self.state == LabelState.UNKNOWN
+                    and self._epoch != previous_epoch):
+                return
             if self.state != LabelState.PRESENTED:
                 raise ConnectionStateError('Removal confirmation is only needed after label presentation')
             self._confirmed = True

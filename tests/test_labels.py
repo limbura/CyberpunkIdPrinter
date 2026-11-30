@@ -97,6 +97,61 @@ class LabelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p._backend.calls[before:], ['F0', 'print', ('feed', 15)])
         self.assertEqual(p.state, LabelState.PRESENTED)
 
+    async def test_confirm_removed_recovers_epoch_change_without_reverse(self):
+        p = await self.create()
+        image = Image.new('1', (384, 24), 1)
+        events = []
+        p._on_event = events.append
+        await p.print_image(image)
+        p._backend.calls.clear()
+        events.clear()
+        p._backend.epoch += 2
+        await p.confirm_removed()
+        self.assertEqual(p.state, LabelState.UNKNOWN)
+        self.assertFalse(p._confirmed)
+        self.assertEqual(p._backend.calls, [])
+        self.assertNotIn('removal_confirmed', [e['event'] for e in events])
+        await p.print_image(image)
+        self.assertEqual(p._backend.calls, ['F0', 'print', ('feed', 15)])
+        self.assertEqual(p.state, LabelState.PRESENTED)
+        p._backend.calls.clear()
+        with self.assertRaises(RemovalRequired):
+            await p.print_image(image)
+        self.assertEqual(p._backend.calls, [])
+        await p.confirm_removed()
+        await p.print_image(image)
+        self.assertEqual(p._backend.calls, [
+            ('reverse', 25), 'F0', 'print', ('feed', 15)])
+
+    async def test_confirm_removed_does_not_hide_active_fault_or_status_failure(self):
+        from cyberwall_id_printer import DeviceStatusError
+        for failure in ('fault', 'timeout'):
+            with self.subTest(failure=failure):
+                p = await self.create()
+                await p.print_image(Image.new('1', (384, 24), 1))
+                p._backend.calls.clear()
+                if failure == 'fault':
+                    p._backend.status = 1
+                    p._backend.epoch += 1
+                    expected = DeviceStatusError
+                else:
+                    p._backend.query_status = AsyncMock(side_effect=TimeoutError())
+                    expected = TimeoutError
+                with self.assertRaises(expected):
+                    await p.confirm_removed()
+                self.assertEqual(p.state, LabelState.UNKNOWN)
+                self.assertFalse(p._confirmed)
+                self.assertEqual(p._backend.calls, [])
+
+    async def test_confirm_removed_still_rejects_unknown_even_if_epoch_changes(self):
+        p = await self.create()
+        await p.poll()
+        p._backend.epoch += 1
+        with self.assertRaises(ConnectionStateError):
+            await p.confirm_removed()
+        self.assertFalse(p._confirmed)
+        self.assertEqual(p._backend.calls, [])
+
     async def test_fault_does_not_kill_session_and_cannot_confirm_unknown(self):
         p = await self.create()
         p._backend.status = 1
