@@ -6,11 +6,15 @@ Interactive V5G label printer experiment, based on a working FunPrint capture.
 
 Scan and select a BLE device (or specify --address to skip discovery).
 Connect once and choose operations repeatedly from the console:
-  1 - send F0 positioning command
+  1 [HEX data] - send F0 positioning (default 00 83 20)
   2 - print one X (40 x 30 mm label)
   3 <mm> - advance paper (experimental A1)
   4 <mm> - retract paper (experimental A0)
   5 - query A3 printer status
+  6 <HEX byte> - BE print mode (00..03)
+  7 <HEX byte> - D0 paper type (00/01, flag 01, experimental)
+  8 [HEX byte] - F4 alternative learning (default 00, experimental)
+  9 <opcode> <flag> [HEX data] - arbitrary V5G packet
   0 - disconnect and exit
 
 Diagnostic mode: paper-out statuses (01/09) are logged but do not block TX.
@@ -101,15 +105,53 @@ def parse_distance(value):
     return mm
 
 
+def parse_hex_data(tokens, size=None):
+    """HEX bytes, spaced or contiguous; reject incomplete/invalid data."""
+    data = bytes.fromhex(' '.join(tokens))
+    if size is not None and len(data) != size:
+        raise ValueError(f'Expected exactly {size} HEX byte(s)')
+    if len(data) > 65535:
+        raise ValueError('Payload exceeds 16-bit length')
+    return data
+
+
+def experimental_frame(command, parts):
+    """Build an explicit diagnostic packet; no implicit extra commands."""
+    if command == '1':
+        return packet(0xF0, parse_hex_data(parts, 3)) if parts else F0
+    if command == '6':
+        data = parse_hex_data(parts, 1)
+        if data[0] > 3:
+            raise ValueError('BE mode must be 00..03')
+        return packet(0xBE, data)
+    if command == '7':
+        data = parse_hex_data(parts, 1)
+        if data[0] not in (0, 1):
+            raise ValueError('D0 paper type must be 00 or 01')
+        # Preserve FunPrint's unusual flag 01 for MXW010.
+        return packet(0xD0, data, response=1)
+    if command == '8':
+        return packet(0xF4, parse_hex_data(parts, 1) if parts else b'\0')
+    if command == '9':
+        if len(parts) < 2:
+            raise ValueError('Expected 9 <opcode> <flag> [HEX data]')
+        op = parse_hex_data(parts[:1], 1)[0]
+        flag = parse_hex_data(parts[1:2], 1)[0]
+        return packet(op, parse_hex_data(parts[2:]), response=flag)
+    raise ValueError('Unknown experimental command')
+
+
 def parse_menu_command(line):
     parts = line.strip().split()
     if not parts:
         return '', None
     if parts[0] in ('3', '4') and len(parts) == 2:
         return parts[0], parse_distance(parts[1])
-    if len(parts) == 1 and parts[0] in ('0', '1', '2', '3', '4', '5'):
+    if parts[0] in ('1', '6', '7', '8', '9'):
+        return parts[0], experimental_frame(parts[0], parts[1:])
+    if len(parts) == 1 and parts[0] in ('0', '2', '3', '4', '5'):
         return parts[0], None
-    raise ValueError('Expected 0, 1, 2, 3 [mm], 4 [mm], or 5')
+    raise ValueError('Expected 0..9; see menu for arguments')
 
 
 class Decoder:
@@ -175,13 +217,13 @@ def make_cross_row(y):
     return bytes(row)
 
 
-def print_packets():
+def print_packets(print_mode=0):
     check_layout()
     # Exact working captured FunPrint control recipe, except raster content/length.
     commands = [packet(0xF2, b'\x01\xc8'), packet(0xA3, b'\0'),
                 packet(0xA4, b'\x34'),
                 packet(0xA6, bytes.fromhex('aa551738445f5f5f44382c')),
-                packet(0xAF, bytes.fromhex('983a')), packet(0xBE, b'\0'),
+                packet(0xAF, bytes.fromhex('983a')), packet(0xBE, bytes((print_mode,))),
                 packet(0xBD, b'\x0a')]
     for y in range(LABEL_LENGTH_PX):
         commands.append(packet(0xA2, make_cross_row(y)))
@@ -195,15 +237,19 @@ def print_packets():
 async def choose_command():
     """Keep asyncio/BLE notifications running during console input."""
     print('\n' + '=' * 49)
-    print('  1 - Отправить F0 (позиционирование этикетки)')
+    print('  1 [HEX 3 байта] - F0 (по умолчанию 00 83 20), например: 1 02 8A 20')
     print('  2 - Напечатать один крест X (40 x 30 мм)')
     print('  3 <мм> - Подать бумагу вперёд (A1), например: 3 6')
     print('  4 <мм> - Втянуть бумагу назад (A0), например: 4 6')
     print('  5 - Запросить состояние принтера (A3)')
+    print('  6 <HEX> - BE: 00 изображение, 01 текст, 02 тату, 03 этикетка')
+    print('  7 <HEX> - D0: 00 обычная бумага, 01 этикетки (эксперимент)')
+    print('  8 [HEX] - F4: альтернативное обучение (по умолчанию 00)')
+    print('  9 <код> <флаг> [HEX данные] - произвольная команда, например: 9 D2 01 00')
     print('  0 - Отключиться и завершить скрипт')
     print('=' * 49)
     try:
-        return (await asyncio.to_thread(input, 'Выбери команду [0/1/2/3/4/5]: ')).strip()
+        return (await asyncio.to_thread(input, 'Выбери команду [0..9]: ')).strip()
     except EOFError:
         return '0'
 
@@ -273,6 +319,9 @@ async def experiment(args, log):
         log('RX ' + bytes(data).hex(' ').upper())
         for frame in decoder.feed(data):
             op, payload = frame[2], frame[6:-2]
+            if op not in (0xA3, 0xAE, 0xF0) or frame[3] != 1:
+                log(f'RX decoded: opcode={op:02X} flag={frame[3]:02X} '
+                    f'payload={payload.hex(" ").upper() or "(empty)"}')
             if frame[3] != 1:
                 continue
             if op == 0xF0:
@@ -300,11 +349,11 @@ async def experiment(args, log):
         await client.start_notify(NOTIFY, notify)
         await asyncio.sleep(1)
 
-        async def send(frame):
+        async def send(frame, verbose=False):
             check()
             # Raster is large: omit per-row A2 TX hex dump entirely.
             # Print operation logs a compact single summary instead.
-            if frame[2] != 0xA2:
+            if verbose or frame[2] != 0xA2:
                 log('TX ' + frame.hex(' ').upper())
             for offset in range(0, len(frame), 20):
                 await asyncio.wait_for(ready.wait(), 10)
@@ -314,11 +363,11 @@ async def experiment(args, log):
                 )
                 await asyncio.sleep(0.01)
 
-        async def position(label):
+        async def position(label, frame=F0):
             log(label)
             while not f0_reply.empty():
                 f0_reply.get_nowait()
-            await send(F0)
+            await send(frame)
             try:
                 reply = await asyncio.wait_for(f0_reply.get(), 15)
             except asyncio.TimeoutError:
@@ -351,6 +400,8 @@ async def experiment(args, log):
         feed_count = 0
         retract_count = 0
         status_count = 0
+        experimental_count = 0
+        print_mode = 0  # Last explicitly requested BE mode for menu print.
         while True:
             check()
             raw_command = await choose_command()
@@ -371,10 +422,23 @@ async def experiment(args, log):
                 break
             if command == '1':
                 f0_count += 1
-                if await position(f'F0 #{f0_count}: Positioning on user request'):
+                if await position(f'F0 #{f0_count}: Positioning on user request', distance_mm):
                     log('F0 finished. Inspect physical position; choose the next command.')
                 else:
                     log('F0 success not confirmed. Inspect physical position; choose the next command.')
+            elif command in ('6', '7', '8', '9'):
+                frame = distance_mm  # Parser returns a complete frame for these commands.
+                experimental_count += 1
+                log(f'EXPERIMENT #{experimental_count}: opcode={frame[2]:02X} '
+                    f'flag={frame[3]:02X} data={frame[6:-2].hex(" ").upper() or "(empty)"}')
+                await send(frame, verbose=True)
+                # Reuse an explicitly selected BE mode in later menu prints,
+                # rather than silently overwriting the user's experiment with BE 00.
+                if (frame[2] == 0xBE and frame[3] == 0
+                        and len(frame[6:-2]) == 1 and frame[6] <= 3):
+                    print_mode = frame[6]
+                    log(f'Next menu print will use BE {print_mode:02X} (not confirmed by device).')
+                log('Packet sent; no completion ACK assumed. Observe RX and physical behaviour.')
             elif command == '5':
                 status_count += 1
                 log(f'A3 #{status_count}: Query printer status')
@@ -386,7 +450,7 @@ async def experiment(args, log):
                     f'offset {X_OFFSET_PX} in {PRINT_WIDTH_PX}-dot raster.')
                 log(f'TX A2: {LABEL_LENGTH_PX} raster rows '
                     f'({PRINT_WIDTH_PX // 8} data bytes each); hex omitted from log.')
-                for frame in print_packets():
+                for frame in print_packets(print_mode):
                     await send(frame)
                 log(f'Settling for {args.settle:g} seconds; this is NOT a print-completion ACK.')
                 await asyncio.sleep(args.settle)
@@ -413,10 +477,10 @@ async def experiment(args, log):
                 log('Motion command sent (not a completion ACK). '
                     'Measure actual movement before choosing the next command.')
             else:
-                print('Неизвестная команда. Введи 0, 1, 2, 3 <мм>, 4 <мм> или 5.')
+                print('Неизвестная команда. Введи 0..9 согласно меню.')
         log(f'Session finished: {f0_count} F0, {print_count} print, '
             f'{feed_count} A1 feed, {retract_count} A0 retract, '
-            f'{status_count} A3 query operation(s).')
+            f'{status_count} A3 query, {experimental_count} experimental operation(s).')
 
 
 def is_black(row, x):
@@ -435,6 +499,27 @@ def self_test():
     assert parse_menu_command('3 6,5') == ('3', 6.5)
     assert parse_menu_command('4') == ('4', None)
     assert parse_menu_command('5') == ('5', None)
+    assert parse_menu_command('1') == ('1', F0)
+    assert parse_menu_command('1 02 8A 20') == ('1', packet(0xF0, bytes.fromhex('028a20')))
+    assert parse_menu_command('1 028A20') == parse_menu_command('1 02 8A 20')
+    assert parse_menu_command('6 03') == ('6', bytes.fromhex('5178be0001000309ff'))
+    assert parse_menu_command('7 00') == ('7', bytes.fromhex('5178d00101000000ff'))
+    assert parse_menu_command('7 01') == ('7', bytes.fromhex('5178d00101000107ff'))
+    assert parse_menu_command('8') == ('8', bytes.fromhex('5178f40001000000ff'))
+    assert parse_menu_command('8 12') == ('8', packet(0xF4, b'\x12'))
+    assert parse_menu_command('9 D2 01 00') == ('9', bytes.fromhex('5178d20101000000ff'))
+    assert parse_menu_command('9 A3 00') == ('9', packet(0xA3, b''))
+    assert parse_menu_command('9 A3 7F 00')[1][3] == 0x7F
+    for invalid_command in ('1 00', '1 00832000', '6', '6 04', '7 02', '8 0001',
+                            '9 A3', '9 A3 0001 00', '9 XX 00', '9 A3 00 F'):
+        try:
+            parse_menu_command(invalid_command)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Invalid menu input accepted: ' + invalid_command)
+    assert [f for f in print_packets(3) if f[2] == 0xBE] == [
+        bytes.fromhex('5178be0001000309ff')]
     assert packet(0xA3, b'\0') == bytes.fromhex('5178a30001000000ff')
     status = bytes.fromhex('5178a301030001039895ff')
     assert Decoder().feed(status) == [status]
@@ -502,7 +587,7 @@ def main():
             output.write(line + '\n')
             output.flush()
         log('Log: ' + str(path))
-        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 0=exit; paper-out TX allowed; no retries; A2 TX hex omitted.')
+        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 6=BE 7=D0 8=F4 9=manual 0=exit; paper-out TX allowed; no retries; print A2 TX hex omitted.')
         try:
             asyncio.run(experiment(args, log))
             return 0
