@@ -16,6 +16,7 @@ Connect once and choose operations repeatedly from the console:
   8 [HEX byte] - F4 alternative learning (default 00, experimental)
   9 <opcode> <flag> [HEX data] - arbitrary V5G packet
   10 [v1 v2 v3 v4] - calculate F0 using FunPrint sensor algorithm (no F0 TX)
+  11 - query A8 firmware version (raw HEX and decoded version)
   0 - disconnect and exit
 
 Diagnostic mode: paper-out statuses (01/09) are logged but do not block TX.
@@ -37,6 +38,7 @@ paper-motion A0/A1 units are NOT raster dots.
 import argparse
 import asyncio
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 import time
@@ -59,6 +61,7 @@ F0 = bytes.fromhex('5178f000030000832069ff')
 FUNPRINT_SCAN_LIMIT = 50
 FUNPRINT_SCAN_DELAY = 0.05
 FUNPRINT_MIN_SD = 60
+MX10_REFERENCE_VERSION = '1.0.11'
 
 
 def crc8(data):
@@ -73,6 +76,22 @@ def crc8(data):
 def packet(op, data, response=False):
     return (b'\x51\x78' + bytes((op, int(response))) +
             len(data).to_bytes(2, 'little') + data + bytes((crc8(data), 255)))
+
+
+def decode_firmware_version(payload):
+    """Decode ASCII dotted version in the observed V5G A8 payload.
+
+    MX10/MX06: 3 metadata bytes, ASCII version, NUL terminator.
+    Also accept a bare ASCII version; leave unknown formats undecoded.
+    """
+    for field in (payload, payload[3:]):
+        try:
+            version = field.rstrip(b'\x00').decode('ascii')
+        except UnicodeDecodeError:
+            continue
+        if re.fullmatch(r'[0-9]+(?:\.[0-9]+){2,}', version):
+            return version
+    return None
 
 
 def funprint_f0(values):
@@ -173,9 +192,9 @@ def parse_menu_command(line):
         return '10', values
     if parts[0] in ('1', '6', '7', '8', '9'):
         return parts[0], experimental_frame(parts[0], parts[1:])
-    if len(parts) == 1 and parts[0] in ('0', '2', '3', '4', '5'):
+    if len(parts) == 1 and parts[0] in ('0', '2', '3', '4', '5', '11'):
         return parts[0], None
-    raise ValueError('Expected 0..10; see menu for arguments')
+    raise ValueError('Expected 0..11; see menu for arguments')
 
 
 class Decoder:
@@ -273,10 +292,11 @@ async def choose_command():
     print(' 10 - Вычислить F0 по FunPrint: до 50 шагов A1 по 1 мм + A3')
     print('      10 v1 v2 v3 v4 - расчёт вручную (4 десятичных показания, без движения)')
     print('      F0 автоматически НЕ отправляется; результат можно ввести в пункт 1')
+    print(' 11 - Запросить версию прошивки (A8)')
     print('  0 - Отключиться и завершить скрипт')
     print('=' * 49)
     try:
-        return (await asyncio.to_thread(input, 'Выбери команду [0..10]: ')).strip()
+        return (await asyncio.to_thread(input, 'Выбери команду [0..11]: ')).strip()
     except EOFError:
         return '0'
 
@@ -338,6 +358,7 @@ async def experiment(args, log):
     decoder = Decoder()
     f0_reply = asyncio.Queue()
     status_reply = asyncio.Queue(maxsize=1)
+    version_reply = asyncio.Queue(maxsize=1)
     ready = asyncio.Event()
     ready.set()
     faults = []
@@ -353,6 +374,10 @@ async def experiment(args, log):
                 continue
             if op == 0xF0:
                 f0_reply.put_nowait(payload)
+            elif op == 0xA8:
+                if version_reply.full():
+                    version_reply.get_nowait()
+                version_reply.put_nowait(frame)
             elif op == 0xAE and payload == b'\x10':
                 ready.clear()
             elif op == 0xAE and payload == b'\0':
@@ -422,6 +447,27 @@ async def experiment(args, log):
             check()
             return reply
 
+        async def query_version():
+            while not version_reply.empty():
+                version_reply.get_nowait()
+            await send(packet(0xA8, b'\0'))
+            try:
+                frame = await asyncio.wait_for(version_reply.get(), 5)
+            except asyncio.TimeoutError:
+                log(f'WARNING: No A8 reply within 5 seconds. No retry. '
+                    f'(Рабочий MX10: {MX10_REFERENCE_VERSION})')
+                return
+            check()
+            payload = frame[6:-2]
+            log('A8 raw frame: ' + frame.hex(' ').upper())
+            log('A8 raw payload: ' + (payload.hex(' ').upper() or '(empty)'))
+            version = decode_firmware_version(payload)
+            if version is None:
+                log(f'Версия прошивки: не удалось распознать формат ответа '
+                    f'(Рабочий MX10: {MX10_REFERENCE_VERSION})')
+            else:
+                log(f'Версия прошивки: {version} (Рабочий MX10: {MX10_REFERENCE_VERSION})')
+
         def report_f0(values, frame, mean, sd):
             data = frame[6:-2].hex(' ').upper()
             log(f'FunPrint F0: readings={values}, mean={mean}, SD={sd:.2f}, '
@@ -470,6 +516,7 @@ async def experiment(args, log):
         feed_count = 0
         retract_count = 0
         status_count = 0
+        version_count = 0
         experimental_count = 0
         print_mode = 0  # Last explicitly requested BE mode for menu print.
         while True:
@@ -496,6 +543,10 @@ async def experiment(args, log):
                     log('F0 finished. Inspect physical position; choose the next command.')
                 else:
                     log('F0 success not confirmed. Inspect physical position; choose the next command.')
+            elif command == '11':
+                version_count += 1
+                log(f'A8 #{version_count}: Query firmware version')
+                await query_version()
             elif command == '10':
                 experimental_count += 1
                 await calculate_f0(distance_mm)
@@ -550,10 +601,11 @@ async def experiment(args, log):
                 log('Motion command sent (not a completion ACK). '
                     'Measure actual movement before choosing the next command.')
             else:
-                print('Неизвестная команда. Введи 0..10 согласно меню.')
+                print('Неизвестная команда. Введи 0..11 согласно меню.')
         log(f'Session finished: {f0_count} F0, {print_count} print, '
             f'{feed_count} A1 feed, {retract_count} A0 retract, '
-            f'{status_count} A3 query, {experimental_count} experimental operation(s).')
+            f'{status_count} A3 query, {version_count} A8 query, '
+            f'{experimental_count} experimental operation(s).')
 
 
 def is_black(row, x):
@@ -562,6 +614,22 @@ def is_black(row, x):
 
 def self_test():
     assert packet(0xF0, bytes.fromhex('008320')) == F0
+    assert parse_menu_command('11') == ('11', None)
+    assert packet(0xA8, b'\0') == bytes.fromhex('5178a80001000000ff')
+    version_frame = bytes.fromhex('5178a8010a00510000312e302e313100a9ff')
+    assert Decoder().feed(version_frame) == [version_frame]
+    assert decode_firmware_version(version_frame[6:-2]) == MX10_REFERENCE_VERSION
+    assert decode_firmware_version(b'\x51\0\0' + b'2.3.4\0') == '2.3.4'
+    assert decode_firmware_version(b'1.9.3.1.2\0') == '1.9.3.1.2'
+    assert decode_firmware_version(b'') is None
+    assert decode_firmware_version(b'\x51\0\0\xff') is None
+    assert decode_firmware_version(b'\x51\0\0abc\0') is None
+    try:
+        parse_menu_command('11 00')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Unexpected A8 arguments accepted')
     candidate, mean, sd = funprint_f0([620, 613, 558, 810])
     assert candidate == packet(0xF0, bytes.fromhex('028a20'))
     assert mean == 650 and 95 < sd < 96
@@ -651,7 +719,7 @@ def self_test():
     print(f'PASS: captured F0, CRC, {LABEL_LENGTH_PX} rows, LSB-first X in '
           f'{LABEL_WIDTH_PX} x {LABEL_LENGTH_PX}, all 4 corners, no automatic A1; '
           'A1=24 units at 6 mm (measured scale); A0 assumed same; max 25 mm; '
-          'FunPrint F0 calculator.')
+          'FunPrint F0 calculator; A8 firmware decoder.')
 
 
 def main():
@@ -676,7 +744,7 @@ def main():
             output.write(line + '\n')
             output.flush()
         log('Log: ' + str(path))
-        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 6=BE 7=D0 8=F4 9=manual 10=FunPrint F0 calculator 0=exit; paper-out TX allowed; no retries; print A2 TX hex omitted.')
+        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 6=BE 7=D0 8=F4 9=manual 10=FunPrint F0 calculator 11=A8 version 0=exit; paper-out TX allowed; no retries; print A2 TX hex omitted.')
         try:
             asyncio.run(experiment(args, log))
             return 0
