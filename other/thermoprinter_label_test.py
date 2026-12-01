@@ -15,6 +15,7 @@ Connect once and choose operations repeatedly from the console:
   7 <HEX byte> - D0 paper type (00/01, flag 01, experimental)
   8 [HEX byte] - F4 alternative learning (default 00, experimental)
   9 <opcode> <flag> [HEX data] - arbitrary V5G packet
+  10 [v1 v2 v3 v4] - calculate F0 using FunPrint sensor algorithm (no F0 TX)
   0 - disconnect and exit
 
 Diagnostic mode: paper-out statuses (01/09) are logged but do not block TX.
@@ -28,8 +29,9 @@ Observed A1 motion saturates around 25 mm; exact firmware limit is unverified.
 Requires: pip install bleak
 Self-check without Bluetooth: python thermoprinter_label_test.py --self-test
 
-F0 parameters and print-control packets are preserved from the working capture;
-they are NOT a general calibration API. Raster geometry assumes 203 dpi (~8 px/mm);
+F0 defaults and print-control packets are preserved from the working capture.
+Menu 10 estimates F0 from the previously reverse-engineered FunPrint algorithm;
+it is experimental and does not automatically transmit F0. Raster geometry assumes 203 dpi (~8 px/mm);
 paper-motion A0/A1 units are NOT raster dots.
 """
 import argparse
@@ -54,6 +56,9 @@ MAX_MOTION_MM = 25.0            # Measured A1 plateau at ~25 mm, likely firmware
 WRITE = '0000ae01-0000-1000-8000-00805f9b34fb'
 NOTIFY = '0000ae02-0000-1000-8000-00805f9b34fb'
 F0 = bytes.fromhex('5178f000030000832069ff')
+FUNPRINT_SCAN_LIMIT = 50
+FUNPRINT_SCAN_DELAY = 0.05
+FUNPRINT_MIN_SD = 60
 
 
 def crc8(data):
@@ -68,6 +73,17 @@ def crc8(data):
 def packet(op, data, response=False):
     return (b'\x51\x78' + bytes((op, int(response))) +
             len(data).to_bytes(2, 'little') + data + bytes((crc8(data), 255)))
+
+
+def funprint_f0(values):
+    """Four consecutive A3 sensor readings; floor mean, population SD about it."""
+    if len(values) != 4 or any(type(v) is not int or not 0 <= v <= 65535
+                               for v in values):
+        raise ValueError('Expected four decimal uint16 sensor values (0..65535)')
+    mean = sum(values) // 4
+    sd = math.sqrt(sum((v - mean) ** 2 for v in values) / 4)
+    data = mean.to_bytes(2, 'big') + b'\x20'
+    return packet(0xF0, data), mean, sd
 
 
 def motion_packet(op, distance_mm):
@@ -147,11 +163,19 @@ def parse_menu_command(line):
         return '', None
     if parts[0] in ('3', '4') and len(parts) == 2:
         return parts[0], parse_distance(parts[1])
+    if parts[0] == '10':
+        if len(parts) == 1:
+            return '10', None
+        if len(parts) != 5:
+            raise ValueError('Expected 10 or 10 <v1> <v2> <v3> <v4> (decimal)')
+        values = [int(value, 10) for value in parts[1:]]
+        funprint_f0(values)  # Validate before performing any operation.
+        return '10', values
     if parts[0] in ('1', '6', '7', '8', '9'):
         return parts[0], experimental_frame(parts[0], parts[1:])
     if len(parts) == 1 and parts[0] in ('0', '2', '3', '4', '5'):
         return parts[0], None
-    raise ValueError('Expected 0..9; see menu for arguments')
+    raise ValueError('Expected 0..10; see menu for arguments')
 
 
 class Decoder:
@@ -246,10 +270,13 @@ async def choose_command():
     print('  7 <HEX> - D0: 00 обычная бумага, 01 этикетки (эксперимент)')
     print('  8 [HEX] - F4: альтернативное обучение (по умолчанию 00)')
     print('  9 <код> <флаг> [HEX данные] - произвольная команда, например: 9 D2 01 00')
+    print(' 10 - Вычислить F0 по FunPrint: до 50 шагов A1 по 1 мм + A3')
+    print('      10 v1 v2 v3 v4 - расчёт вручную (4 десятичных показания, без движения)')
+    print('      F0 автоматически НЕ отправляется; результат можно ввести в пункт 1')
     print('  0 - Отключиться и завершить скрипт')
     print('=' * 49)
     try:
-        return (await asyncio.to_thread(input, 'Выбери команду [0..9]: ')).strip()
+        return (await asyncio.to_thread(input, 'Выбери команду [0..10]: ')).strip()
     except EOFError:
         return '0'
 
@@ -393,6 +420,49 @@ async def experiment(args, log):
                 return
             log('A3 query result (first A3 notification after TX): ' + reply.hex(' ').upper())
             check()
+            return reply
+
+        def report_f0(values, frame, mean, sd):
+            data = frame[6:-2].hex(' ').upper()
+            log(f'FunPrint F0: readings={values}, mean={mean}, SD={sd:.2f}, '
+                f'payload={data}')
+            log('Calculated packet: ' + frame.hex(' ').upper())
+            if sd >= FUNPRINT_MIN_SD:
+                log('SD >= 60: FunPrint criterion met.')
+            else:
+                log('WARNING: SD < 60: FunPrint would continue scanning; candidate only.')
+            log(f'To send this candidate manually, enter: 1 {data}')
+
+        async def calculate_f0(values=None):
+            if values is not None:
+                frame, mean, sd = funprint_f0(values)
+                report_f0(values, frame, mean, sd)
+                return
+            log('FunPrint-style scan: up to 50 A1 steps of 1 mm; '
+                '50 ms delay before A3; no automatic F0. Ensure sufficient paper.')
+            window = []
+            for step in range(1, FUNPRINT_SCAN_LIMIT + 1):
+                frame, _ = motion_packet(0xA1, 1)
+                await send(frame)
+                await asyncio.sleep(FUNPRINT_SCAN_DELAY)
+                reply = await query_status()
+                if reply is None or len(reply) < 3:
+                    log('WARNING: Missing/short A3 sensor reply; scan stopped. '
+                        'No further movement or F0 sent.')
+                    return
+                value = int.from_bytes(reply[1:3], 'big')
+                window = (window + [value])[-4:]
+                log(f'F0 scan step {step}/{FUNPRINT_SCAN_LIMIT}: '
+                    f'sensor={value}, window={window}')
+                if len(window) < 4:
+                    continue
+                candidate, mean, sd = funprint_f0(window)
+                log(f'F0 scan mean={mean}, SD={sd:.2f}')
+                if sd >= FUNPRINT_MIN_SD:
+                    report_f0(window, candidate, mean, sd)
+                    return
+            log('WARNING: No window with SD >= 60 within 50 steps. '
+                'No new F0 accepted or sent; inspect log and paper position.')
 
         log('Connected. Menu is ready; no automatic positioning or printing.')
         f0_count = 0
@@ -426,6 +496,9 @@ async def experiment(args, log):
                     log('F0 finished. Inspect physical position; choose the next command.')
                 else:
                     log('F0 success not confirmed. Inspect physical position; choose the next command.')
+            elif command == '10':
+                experimental_count += 1
+                await calculate_f0(distance_mm)
             elif command in ('6', '7', '8', '9'):
                 frame = distance_mm  # Parser returns a complete frame for these commands.
                 experimental_count += 1
@@ -477,7 +550,7 @@ async def experiment(args, log):
                 log('Motion command sent (not a completion ACK). '
                     'Measure actual movement before choosing the next command.')
             else:
-                print('Неизвестная команда. Введи 0..9 согласно меню.')
+                print('Неизвестная команда. Введи 0..10 согласно меню.')
         log(f'Session finished: {f0_count} F0, {print_count} print, '
             f'{feed_count} A1 feed, {retract_count} A0 retract, '
             f'{status_count} A3 query, {experimental_count} experimental operation(s).')
@@ -489,6 +562,21 @@ def is_black(row, x):
 
 def self_test():
     assert packet(0xF0, bytes.fromhex('008320')) == F0
+    candidate, mean, sd = funprint_f0([620, 613, 558, 810])
+    assert candidate == packet(0xF0, bytes.fromhex('028a20'))
+    assert mean == 650 and 95 < sd < 96
+    assert funprint_f0([100, 100, 220, 220])[2] == 60
+    assert funprint_f0([131, 131, 131, 132])[1] == 131
+    assert funprint_f0([409] * 4)[0] == packet(0xF0, bytes.fromhex('019920'))
+    assert parse_menu_command('10') == ('10', None)
+    assert parse_menu_command('10 620 613 558 810') == ('10', [620, 613, 558, 810])
+    for invalid in ('10 1 2 3', '10 -1 2 3 4', '10 65536 2 3 4', '10 x 2 3 4'):
+        try:
+            parse_menu_command(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Invalid F0 calculator input accepted: ' + invalid)
     assert motion_packet(0xA1, 6)[0] == packet(0xA1, bytes.fromhex('1800'))
     assert motion_packet(0xA0, 6)[0] == packet(0xA0, bytes.fromhex('1800'))
     assert motion_packet(0xA1, 6)[1] == 24
@@ -562,7 +650,8 @@ def self_test():
     assert Decoder().feed(ack[:-2] + b'\x00\xff') == []
     print(f'PASS: captured F0, CRC, {LABEL_LENGTH_PX} rows, LSB-first X in '
           f'{LABEL_WIDTH_PX} x {LABEL_LENGTH_PX}, all 4 corners, no automatic A1; '
-          'A1=24 units at 6 mm (measured scale); A0 assumed same; max 25 mm.')
+          'A1=24 units at 6 mm (measured scale); A0 assumed same; max 25 mm; '
+          'FunPrint F0 calculator.')
 
 
 def main():
@@ -587,7 +676,7 @@ def main():
             output.write(line + '\n')
             output.flush()
         log('Log: ' + str(path))
-        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 6=BE 7=D0 8=F4 9=manual 0=exit; paper-out TX allowed; no retries; print A2 TX hex omitted.')
+        log('Experimental captured V5G recipe; interactive commands 1=F0 2=X 3=A1(mm) 4=A0(mm) 5=A3 6=BE 7=D0 8=F4 9=manual 10=FunPrint F0 calculator 0=exit; paper-out TX allowed; no retries; print A2 TX hex omitted.')
         try:
             asyncio.run(experiment(args, log))
             return 0
