@@ -33,9 +33,12 @@ class LabelSettings:
     settle_seconds: float = 3.0
     motion_settle_seconds: float = 5.0
     gap_mm: float = 2.0
+    calibration_threshold: int = 300
 
     def __post_init__(self):
         object.__setattr__(self, 'confirmation', RemovalConfirmation(self.confirmation))
+        if type(self.calibration_threshold) is not int or not 0 <= self.calibration_threshold <= 65535:
+            raise ValueError('calibration_threshold must be an integer from 0 to 65535')
         for key in ('feed_mm', 'retract_mm', 'gap_mm', 'position_timeout', 'settle_seconds', 'motion_settle_seconds'):
             value = getattr(self, key)
             if isinstance(value, bool) or not isfinite(value) or value <= 0:
@@ -201,11 +204,13 @@ class LabelPrinter:
             self._event('removal_confirmed')
 
     async def _position(self):
-        log.info("POSITION start state=%s position_timeout=%s", self.state.value, self.settings.position_timeout)
+        log.info("POSITION start state=%s position_timeout=%s calibration_threshold=%d",
+                 self.state.value, self.settings.position_timeout, self.settings.calibration_threshold)
         started = time.monotonic()
         self._event('positioning')
         epoch = self._epoch
-        await self._backend.position(self.settings.position_timeout)
+        await self._backend.position(self.settings.position_timeout,
+                                     calibration_threshold=self.settings.calibration_threshold)
         await self._status()
         if self._epoch != epoch:
             raise PrinterError('Printer condition changed during positioning')

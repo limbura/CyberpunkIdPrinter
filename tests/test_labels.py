@@ -10,6 +10,7 @@ from cyberwall_id_printer import (LabelPrinter, LabelSettings, LabelState, Remov
 class FakeBackend:
     def __init__(self):
         self.calls = []
+        self.thresholds = []
         self.epoch = 0
         self.status = 0
         self.fail = None
@@ -20,7 +21,8 @@ class FakeBackend:
         return {0: 'normal', 0x80: 'normal', 1: 'paper_out'}.get(status, 'unknown')
 
     async def query_status(self): return self.status, self.epoch, 0
-    async def position(self, timeout):
+    async def position(self, timeout, *, calibration_threshold):
+        self.thresholds.append(calibration_threshold)
         self.calls.append('F0')
         if self.fail == 'position': raise TimeoutError()
     async def move(self, mm, *, reverse, settle):
@@ -64,7 +66,7 @@ class LabelTests(unittest.IsolatedAsyncioTestCase):
             events.append(('motion_start', reverse, settle))
             await asyncio.sleep(0)
             events.append('motion_finished')
-        async def position(timeout):
+        async def position(timeout, *, calibration_threshold):
             self.assertEqual(events[-1], 'motion_finished')
             events.append('F0')
         p._backend.move = move
@@ -224,6 +226,29 @@ class LabelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OSError): await b.connect('test')
         self.assertEqual(b._connect_once.await_count, 2)
 
+    async def test_calibration_threshold_used_for_all_positioning(self):
+        p = await self.create('never')
+        image = Image.new('1', (384, 24), 1)
+        self.assertEqual(p.settings.calibration_threshold, 300)
+        await p.print_image(image)
+        self.assertEqual(p._backend.thresholds, [300])
+        p.settings = LabelSettings(confirmation='never', calibration_threshold=250)
+        await p.print_image(image)  # PRESENTED: retract and calibrate.
+        await p.recover()           # Explicit forward calibration.
+        await p.print_image(image)  # READY: no calibration.
+        self.assertEqual(p._backend.thresholds, [300, 250, 250])
+        await p.disconnect()
+        await p.connect('test')
+        await p.print_image(image)  # UNKNOWN after reconnect.
+        self.assertEqual(p._backend.thresholds, [300, 250, 250, 250])
+
+    def test_calibration_threshold_validation(self):
+        for value in (-1, 65536, 300.0, True, '300', None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LabelSettings(calibration_threshold=value)
+        for value in (0, 131, 300, 65535):
+            self.assertEqual(LabelSettings(calibration_threshold=value).calibration_threshold, value)
+
     def test_settings_validation(self):
         for kwargs in ({'feed_mm': 26}, {'retract_mm': 0}, {'settle_seconds': 0.1}, {'confirmation': 'yes'}, {'confirmation': 'recovery'}):
             with self.assertRaises(ValueError): LabelSettings(**kwargs)
@@ -259,6 +284,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.opcode for f in frames], [0xF2,0xA3,0xA4,0xA6,0xAF,0xBE,0xBD] + [0xA2]*24 + [0xBD,0xA6,0xA3,0xA3])
         self.assertEqual(frames[7].payload, b'\x01' + bytes(47))
         self.assertEqual(packet(0xF0, bytes.fromhex('008320')).hex(), '5178f000030000832069ff')
+
+    async def test_position_encodes_configured_threshold_big_endian(self):
+        from cyberwall_id_printer.backends.label_timini import LabelTiMiniBackend, LabelRuntime, FAMILY
+        from timiniprint.protocol.packet import PrefixedPacketStreamDecoder
+        from types import SimpleNamespace
+        backend = LabelTiMiniBackend()
+        send = AsyncMock()
+        backend._connected = SimpleNamespace(_connection=SimpleNamespace(
+            send_control_packet_wait_notification=send))
+        backend.runtime = LabelRuntime()
+        backend.pump = AsyncMock()
+        for value, expected in ((None, b'\x01\x2c\x20'), (131, b'\x00\x83\x20'),
+                                (650, b'\x02\x8a\x20')):
+            with self.subTest(value=value):
+                kwargs = {} if value is None else {'calibration_threshold': value}
+                await backend.position(20, **kwargs)
+                frames = PrefixedPacketStreamDecoder(FAMILY).feed(send.await_args.args[0])
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0].opcode, 0xF0)
+                self.assertEqual(frames[0].payload, expected)
+                self.assertEqual(send.await_args.kwargs['timeout'], 20)
+                self.assertTrue(send.await_args.kwargs['required'])
+        self.assertEqual(send.await_count, 3)
 
     async def test_real_connector_passes_timeout_and_closes_failed_socket(self):
         from cyberwall_id_printer.backends.ble_connector import connector_with_timeout

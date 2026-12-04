@@ -144,15 +144,19 @@ class LabelTiMiniBackend(TiMiniBackend):
             timeout=self.timeout, required=True)
         return self.runtime.snapshot()
 
-    async def position(self, timeout):
+    async def position(self, timeout, *, calibration_threshold=300):
+        if type(calibration_threshold) is not int or not 0 <= calibration_threshold <= 65535:
+            raise ValueError('calibration_threshold must be an integer from 0 to 65535')
+        payload = calibration_threshold.to_bytes(2, 'big') + b'\x20'
         decoder = PrefixedPacketStreamDecoder(FAMILY)
         def match(data):
             return any(f.opcode == 0xF0 and f.payload == b'\x01'
                        for f in decoder.feed(data))
         with self.runtime.operation():
-            log.debug("TX F0 positioning start")
+            log.debug("TX F0 positioning start threshold=%d payload=%s",
+                      calibration_threshold, payload.hex(" "))
             await self.connection.send_control_packet_wait_notification(
-                packet(0xF0, bytes.fromhex('008320')), label='label positioning F0',
+                packet(0xF0, payload), label='label positioning F0',
                 match=match, timeout=timeout, required=True)
             await self.pump(0.5)
 
