@@ -286,7 +286,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet(0xF0, bytes.fromhex('008320')).hex(), '5178f000030000832069ff')
 
     async def test_position_encodes_configured_threshold_big_endian(self):
-        from cyberwall_id_printer.backends.label_timini import LabelTiMiniBackend, LabelRuntime, FAMILY
+        from cyberwall_id_printer.backends.label_timini import LabelTiMiniBackend, LabelRuntime, FAMILY, packet
         from timiniprint.protocol.packet import PrefixedPacketStreamDecoder
         from types import SimpleNamespace
         backend = LabelTiMiniBackend()
@@ -294,6 +294,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         backend._connected = SimpleNamespace(_connection=SimpleNamespace(
             send_control_packet_wait_notification=send))
         backend.runtime = LabelRuntime()
+        backend.runtime.handle_notification(Mock(), packet(0xA3, b'\0'))
         backend.pump = AsyncMock()
         for value, expected in ((None, b'\x01\x2c\x20'), (131, b'\x00\x83\x20'),
                                 (650, b'\x02\x8a\x20')):
